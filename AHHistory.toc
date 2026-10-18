@@ -18,4 +18,5 @@
 ## SavedVariables: AHHistoryDB
 ## X-Curse-Project-ID: 1734792
 
+Locales.lua
 AHHistory.lua

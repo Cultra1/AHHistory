@@ -1,5 +1,16 @@
 # AH History
 
+## v1.1.0
+
+- New sort toggle in the History tab (bottom right, next to your gold): sort by last purchase or by how often you bought an item (number of purchases, not quantity).
+- The History tab tooltip now always lists all characters that bought the item. With a character filter, that character is listed first.
+- Gold spent is now recorded for every purchase and shown in the tooltips. New command `/ahhistory gold` shows the total, the spending per character and the items you spent the most gold on. Only purchases from this version on are counted.
+- Price comparison: when you open an item to buy it, "Last paid: ..." shows the unit price you paid last time (stackable goods below the buy button, pets and equipment in the item header). Green means cheaper now, red more expensive. Below it, the average unit price of your purchases. Optionally also in the search results, off by default.
+- Right-click an item in the History tab to add it to or remove it from Blizzard's Auction House favorites.
+- Caged battle pets now show the purchase counter in their tooltip as well.
+- Every purchase is now also stored individually (time, price, quantity, character), up to the newest 50,000, as a basis for future features like spending over time. Clearing the list does not touch it.
+- Translations: German, French, Spanish, Portuguese (Brazil), Italian and Russian. The language can be changed in the options, independent of the game language.
+
 ## v1.0.3
 
 - Fixed: Lua error in `ScrollBox.lua` when opening the Auction House.

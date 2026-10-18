@@ -1,5 +1,6 @@
 -- AH History: adds a "History" tab to the Auction House
 local ADDON_NAME, ns = ...
+local L = ns.L
 
 local DEFAULT_MAX_ENTRIES = 5000
 local ALL          = "__ALL__"
@@ -28,7 +29,50 @@ local function Debug(...) if debugMode then Print(...) end end
 -- Data
 --   db.entries[key]: visible list, limited by the "Maximum list entries" option
 --   db.stats[key]:   counters (purchases + quantity), never pruned or deleted
+--   db.log:          every single purchase, oldest first, up to MAX_LOG entries.
+--                    Not shown anywhere yet, collected for future features.
+--                    One string per purchase:
+--                      "time;key;qty;total;char;itemLevel"
+--                    time = Unix time, key = "item:123" / "pet:456",
+--                    total = copper paid (empty if unknown), char = index into
+--                    db.logChars, itemLevel = for equipment only (empty otherwise)
+--   db.logChars:     list of "Name-Realm" used by db.log
 ---------------------------------------------------------------------------
+
+local MAX_LOG = 50000
+local logCharIndex   -- "Name-Realm" -> index in db.logChars, built on first use
+
+local function LogCharIndex(charKey)
+    if not logCharIndex then
+        logCharIndex = {}
+        for i, k in ipairs(db.logChars) do logCharIndex[k] = i end
+    end
+    local i = logCharIndex[charKey]
+    if not i then
+        db.logChars[#db.logChars + 1] = charKey
+        i = #db.logChars
+        logCharIndex[charKey] = i
+    end
+    return i
+end
+
+local function AddToLog(now, key, itemID, link, qty, total)
+    local level = ""
+    if link and C_Item.IsEquippableItem and C_Item.IsEquippableItem(itemID) then
+        level = C_Item.GetDetailedItemLevelInfo(link) or ""
+    end
+    db.log[#db.log + 1] = ("%d;%s;%d;%s;%d;%s"):format(now, key, qty,
+        total and tostring(total) or "", LogCharIndex(playerKey), tostring(level))
+end
+
+-- Keep only the newest MAX_LOG purchases; runs on logout
+local function TrimLog()
+    local extra = #db.log - MAX_LOG
+    if extra <= 0 then return end
+    local kept = {}
+    for i = extra + 1, #db.log do kept[#kept + 1] = db.log[i] end
+    db.log = kept
+end
 
 -- Duplicate key: same item = same itemID (pets: same species)
 local function EntryKey(itemID, link)
@@ -79,13 +123,26 @@ local function RecordPurchase(itemID, link, qty, total)
     c.lastTime, c.lastQty, c.lastUnit = now, qty, unit
     e.chars[playerKey] = c
 
-    -- Counters
+    -- Counters (gold in copper, only known for purchases since gold tracking was added)
     local s = db.stats[key] or { count = 0, qty = 0, chars = {} }
     s.count, s.qty = s.count + 1, s.qty + qty
     local sc = s.chars[playerKey] or { count = 0, qty = 0 }
     sc.count, sc.qty = sc.count + 1, sc.qty + qty
+    if total and total > 0 then
+        s.gold  = (s.gold or 0) + total
+        sc.gold = (sc.gold or 0) + total
+        -- gold, quantity and number of the purchases counted for the average price
+        -- (qty and count also include older purchases without a known price)
+        s.avgGold   = (s.avgGold or 0) + total
+        s.avgQty    = (s.avgQty or 0) + qty
+        s.avgCount  = (s.avgCount or 0) + 1
+    end
+    -- last price paid, kept with the counters so clearing the list does not lose it
+    if unit then s.lastUnit, s.lastChar = unit, playerKey end
     s.chars[playerKey] = sc
     db.stats[key] = s
+
+    AddToLog(now, key, itemID, link, qty, total)
 
     Debug("Saved:", link or itemID, "x" .. qty)
     if ns.Refresh then ns.Refresh() end
@@ -232,6 +289,21 @@ end
 local pendingBuyView   -- { itemID, level, name, expires }
 local openedFromHistory = false   -- buy view was opened from the History tab
 
+-- Blizzard's item key for a list entry (used for the buy view and favorites)
+local function MakeEntryItemKey(e)
+    if not C_AuctionHouse.MakeItemKey then return nil end
+    local species = e.link and e.link:match("|Hbattlepet:(%d+)")
+    if species then
+        return C_AuctionHouse.MakeItemKey(82800, 0, 0, tonumber(species))   -- 82800 = pet cage
+    end
+    -- equipment is listed per item level, so use the level of the bought item
+    local level = 0
+    if e.link and C_Item.IsEquippableItem and C_Item.IsEquippableItem(e.itemID) then
+        level = C_Item.GetDetailedItemLevelInfo(e.link) or 0
+    end
+    return C_AuctionHouse.MakeItemKey(e.itemID, level)
+end
+
 -- Open an item directly in Blizzard's buy view, the same way as clicking a
 -- search result. Returns false if that is not possible, the caller then falls
 -- back to a name search.
@@ -242,18 +314,7 @@ local function OpenBuyView(e, name)
         return false
     end
 
-    local itemKey
-    local species = e.link and e.link:match("|Hbattlepet:(%d+)")
-    if species then
-        itemKey = C_AuctionHouse.MakeItemKey(82800, 0, 0, tonumber(species))   -- 82800 = pet cage
-    else
-        -- equipment is listed per item level, so use the level of the bought item
-        local level = 0
-        if e.link and C_Item.IsEquippableItem and C_Item.IsEquippableItem(e.itemID) then
-            level = C_Item.GetDetailedItemLevelInfo(e.link) or 0
-        end
-        itemKey = C_AuctionHouse.MakeItemKey(e.itemID, level)
-    end
+    local itemKey = MakeEntryItemKey(e)
     if not itemKey then return false end
 
     local level = itemKey.itemLevel or 0
@@ -284,16 +345,31 @@ local function CheckEmptyBuyView(itemKey)
     local count = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
     Debug(("Buy view for item level %d: %d listings"):format(p.level, count))
     if count == 0 then
-        Print(("No listings at item level %d, showing all versions."):format(p.level))
+        Print(L["No listings at item level %d, showing all versions."]:format(p.level))
         SearchInAH(p.name)
     end
 end
 
 local function FormatStats(count, qty)
-    return ("Bought %d time(s), %s total"):format(count or 0, BreakUpLargeNumbers(qty or 0))
+    return L["Bought %d time(s), %s total"]:format(count or 0, BreakUpLargeNumbers(qty or 0))
 end
 
--- Columns from right to left; the item column fills the rest
+-- Gold spent in a compact form: whole gold only from 1 gold on
+local function FormatGold(copper)
+    copper = copper or 0
+    if copper >= 10000 then copper = copper - copper % 10000 end
+    return GetMoneyString(copper, true)
+end
+
+-- "12x, 260 total" for one character, plus the gold spent if known
+local function FormatCharStats(sc)
+    local text = L["%dx, %s total"]:format(sc.count or 0, BreakUpLargeNumbers(sc.qty or 0))
+    if (sc.gold or 0) > 0 then text = text .. ", " .. FormatGold(sc.gold) end
+    return text
+end
+
+-- Columns from right to left; the item column fills the rest.
+-- Labels are locale keys, translated when shown (the language is chosen later).
 local RIGHT_COLS = {
     { key = "date",  label = "Last bought", width = 90,  justify = "RIGHT" },
     { key = "price", label = "Unit price",  width = 115, justify = "RIGHT" },
@@ -337,26 +413,28 @@ local function Row_OnEnter(self)
     GameTooltip:AddLine(" ")
     local s = db.stats[d.key]
     if s then
-        if db.filter == ALL then
-            GameTooltip:AddLine(FormatStats(s.count, s.qty), 1, 1, 1)
-            local n = 0
-            for _ in pairs(s.chars) do n = n + 1 end
-            if n > 1 then
-                for charKey, sc in pairs(s.chars) do
-                    GameTooltip:AddDoubleLine(GetCharLabel(charKey),
-                        ("%dx, %s total"):format(sc.count or 0, BreakUpLargeNumbers(sc.qty or 0)),
-                        1, 1, 1, 1, 1, 1)
-                end
-            end
-        else
-            local sc = s.chars[db.filter]
-            if sc then GameTooltip:AddLine(FormatStats(sc.count, sc.qty), 1, 1, 1) end
+        GameTooltip:AddLine(FormatStats(s.count, s.qty), 1, 1, 1)
+        if (s.gold or 0) > 0 then
+            GameTooltip:AddLine(L["Gold spent: %s"]:format(FormatGold(s.gold)), 1, 1, 1)
+        end
+        -- always list all buyers: the filtered character first, then most purchases first
+        local buyers = {}
+        for charKey in pairs(s.chars) do buyers[#buyers + 1] = charKey end
+        table.sort(buyers, function(a, b)
+            if (a == db.filter) ~= (b == db.filter) then return a == db.filter end
+            local ca, cb = s.chars[a].count or 0, s.chars[b].count or 0
+            if ca ~= cb then return ca > cb end
+            return a < b
+        end)
+        for _, charKey in ipairs(buyers) do
+            local sc = s.chars[charKey]
+            GameTooltip:AddDoubleLine(GetCharLabel(charKey), FormatCharStats(sc), 1, 1, 1, 1, 1, 1)
         end
     end
-    GameTooltip:AddLine("Click: open in Buy tab", 0.6, 0.6, 0.6)
-    GameTooltip:AddLine("Alt-click: search by name", 0.6, 0.6, 0.6)
-    GameTooltip:AddLine("Shift-click: link in chat", 0.6, 0.6, 0.6)
-    GameTooltip:AddLine("Right-click: remove", 0.6, 0.6, 0.6)
+    GameTooltip:AddLine(L["Click: open in Buy tab"], 0.6, 0.6, 0.6)
+    GameTooltip:AddLine(L["Alt-click: search by name"], 0.6, 0.6, 0.6)
+    GameTooltip:AddLine(L["Shift-click: link in chat"], 0.6, 0.6, 0.6)
+    GameTooltip:AddLine(L["Right-click: menu"], 0.6, 0.6, 0.6)
     GameTooltip:Show()
 end
 
@@ -370,14 +448,29 @@ local function ShowRowMenu(row)
     local name = row.cells.item:GetText() or ""
     MenuUtil.CreateContextMenu(row, function(_, root)
         root:CreateTitle(name)
+
+        -- Blizzard's own AH favorites (the star in the Buy tab)
+        local itemKey = C_AuctionHouse.SetFavoriteItem and C_AuctionHouse.IsFavoriteItem
+            and MakeEntryItemKey(d.e)
+        if itemKey then
+            local isFavorite = C_AuctionHouse.IsFavoriteItem(itemKey)
+            root:CreateButton(isFavorite and L["Remove from AH favorites"] or L["Add to AH favorites"], function()
+                if not isFavorite and C_AuctionHouse.HasMaxFavorites and C_AuctionHouse.HasMaxFavorites() then
+                    Print(L["Your Auction House favorites list is full."])
+                    return
+                end
+                C_AuctionHouse.SetFavoriteItem(itemKey, not isFavorite)
+            end)
+        end
+
         if db.filter == ALL then
-            root:CreateButton("Remove from history", function()
+            root:CreateButton(L["Remove from history"], function()
                 RemoveItem(d.key)
                 ns.Refresh()
             end)
         else
             local charKey = db.filter
-            root:CreateButton("Remove for " .. GetCharLabel(charKey), function()
+            root:CreateButton(L["Remove for %s"]:format(GetCharLabel(charKey)), function()
                 RemoveItemForChar(d.key, charKey)
                 ns.Refresh()
             end)
@@ -455,7 +548,7 @@ local classRank = {}
 for i, id in ipairs(CLASS_ORDER) do classRank[id] = i end
 
 local TIME_RANGES = {
-    { label = "All time" },
+    { label = "All time" },                 -- labels are locale keys
     { days = 1,  label = "Last 24 hours" },
     { days = 7,  label = "Last 7 days" },
     { days = 30, label = "Last 30 days" },
@@ -465,11 +558,11 @@ local GetClassInfo    = C_Item.GetItemClassInfo or GetItemClassInfo
 local GetSubClassInfo = C_Item.GetItemSubClassInfo or GetItemSubClassInfo
 
 local function ClassName(classID)
-    return (classID and classID >= 0 and GetClassInfo(classID)) or "Other"
+    return (classID and classID >= 0 and GetClassInfo(classID)) or L["Other"]
 end
 
 local function SubClassName(classID, subClassID)
-    return (subClassID and subClassID >= 0 and (GetSubClassInfo(classID, subClassID))) or "Other"
+    return (subClassID and subClassID >= 0 and (GetSubClassInfo(classID, subClassID))) or L["Other"]
 end
 
 local function GetItemClass(itemID)
@@ -557,7 +650,7 @@ end
 
 local function UpdateSidebar(classCounts, subCounts, poolCount)
     local items = {
-        { kind = "all", name = "All categories", count = poolCount, selected = not catFilter.classID },
+        { kind = "all", name = L["All categories"], count = poolCount, selected = not catFilter.classID },
     }
 
     -- always show the selected category, even if it is currently empty
@@ -668,8 +761,17 @@ function ns.Refresh()
         if inCategory then list[#list + 1] = d end
     end
 
-    -- most recently bought at the top
+    -- most recently bought at the top, or most often bought (number of
+    -- purchases, not quantity) with the most recent first on a tie
+    if db.options.sortMode == "count" then
+        for _, d in ipairs(list) do
+            local s = db.stats[d.key]
+            local sc = s and (filter == ALL and s or s.chars[filter])
+            d.count = sc and sc.count or 0
+        end
+    end
     table.sort(list, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
         if a.t ~= b.t then return a.t > b.t end
         return a.key < b.key
     end)
@@ -677,11 +779,11 @@ function ns.Refresh()
 
     ui.scrollBox:SetDataProvider(CreateDataProvider(list), ScrollBoxConstants.RetainScrollPosition)
     if #list ~= total then
-        ui.count:SetText(("%d / %d items"):format(#list, total))
-        ui.empty:SetText("No matching items.")
+        ui.count:SetText(L["%d / %d items"]:format(#list, total))
+        ui.empty:SetText(L["No matching items."])
     else
-        ui.count:SetText(("%d items"):format(total))
-        ui.empty:SetText("No purchases recorded yet.")
+        ui.count:SetText(L["%d items"]:format(total))
+        ui.empty:SetText(L["No purchases recorded yet."])
     end
     ui.empty:SetShown(#list == 0)
 
@@ -732,10 +834,9 @@ local function AskClear()
     pendingClear = db.filter
     local text
     if pendingClear == ALL then
-        text = "Clear the purchase list for ALL characters?\nPurchase counters are kept."
+        text = L["Clear the purchase list for ALL characters?\nPurchase counters are kept."]
     else
-        text = ("Clear the purchase list of %s?\nPurchase counters are kept.")
-            :format(GetCharLabel(pendingClear))
+        text = L["Clear the purchase list of %s?\nPurchase counters are kept."]:format(GetCharLabel(pendingClear))
     end
     StaticPopup_Show("AHHISTORY_CLEAR", text)
 end
@@ -810,16 +911,54 @@ local function SetGroupHint(text)
     groupHint:SetShown(text ~= nil)
 end
 
-local function IsKnownItemKey(itemKey)
-    if type(itemKey) ~= "table" or not itemKey.itemID then return false end
-    local key
+-- Our key ("item:123" / "pet:456") for one of Blizzard's item keys
+local function StatsKey(itemKey)
+    if type(itemKey) ~= "table" or not itemKey.itemID then return nil end
     if itemKey.battlePetSpeciesID and itemKey.battlePetSpeciesID > 0 then
-        key = "pet:" .. itemKey.battlePetSpeciesID
-    else
-        key = "item:" .. itemKey.itemID
+        return "pet:" .. itemKey.battlePetSpeciesID
     end
-    local s = db.stats[key]      -- counters instead of list: includes cleared entries
+    return "item:" .. itemKey.itemID
+end
+
+local function IsKnownItemKey(itemKey)
+    local key = StatsKey(itemKey)
+    local s = key and db.stats[key]      -- counters instead of list: includes cleared entries
     return s ~= nil and (s.count or 0) > 0
+end
+
+-- Last unit price paid and by whom. Kept with the counters since the price
+-- comparison was added, older purchases only have it in the list.
+local function GetLastPaid(key)
+    local s, e = db.stats[key], db.entries[key]
+    if s and s.lastUnit then return s.lastUnit, s.lastChar end
+    if e and e.lastUnit then return e.lastUnit, e.lastChar end
+end
+
+-- Unit prices: copper only below 1 silver, silver only below 1,000 gold
+local function FormatPrice(copper)
+    if copper >= 10000000 then
+        copper = copper - copper % 10000
+    elseif copper >= 100 then
+        copper = copper - copper % 100
+    end
+    return GetMoneyString(copper, true)
+end
+
+-- Short form for the result rows: whole gold from 1 gold on, whole silver below
+local function FormatShortPrice(copper)
+    if copper >= 10000 then
+        copper = copper - copper % 10000
+    elseif copper >= 100 then
+        copper = copper - copper % 100
+    end
+    return GetMoneyString(copper, true)
+end
+
+-- Last paid price, green if it is cheaper now, red if it is more expensive now
+local function FormatLastPaid(lastUnit, nowUnit, formatter)
+    local text = (formatter or FormatPrice)(lastUnit)
+    if not nowUnit or nowUnit == lastUnit then return text end
+    return (nowUnit < lastUnit and "|cff40ff40" or "|cffff5050") .. text .. "|r"
 end
 
 -- Reorders the search results: known items first, within both groups
@@ -833,7 +972,7 @@ local function HandlePrevBoughtResults(frame)
     -- previous search. Neither reorder it nor load more batches of it,
     -- otherwise the Auction House stays busy and our search never gets through.
     if not ResultsAreOurs(results) then
-        SetGroupHint("Loading current listings...")
+        SetGroupHint(L["Loading current listings..."])
         return
     end
 
@@ -885,7 +1024,7 @@ local function HandlePrevBoughtResults(frame)
     Debug(("Previously bought: %d results (%d duplicates removed), %d available, complete: %s")
         :format(i, oldLen - i, #available, tostring(complete)))
     if not complete then
-        SetGroupHint("Loading current listings...")
+        SetGroupHint(L["Loading current listings..."])
         C_AuctionHouse.RequestMoreBrowseResults()
     elseif #none > 0 and prevRequeries < PREV_MAX_REQUERIES then
         -- The server does not always include all listings the first time, a
@@ -893,7 +1032,7 @@ local function HandlePrevBoughtResults(frame)
         if not prevRequeryScheduled then
             prevRequeryScheduled = true
             local searchId = prevSearchId
-            SetGroupHint("Loading current listings...")
+            SetGroupHint(L["Loading current listings..."])
             Debug(("Previously bought: %d not available, asking again in 1s"):format(#none))
             C_Timer.After(1, function()
                 prevRequeryScheduled = false
@@ -926,9 +1065,9 @@ local function GroupKnownFirst(frame)
         local limit = db.options.groupLoadLimit or DEFAULT_GROUP_LOAD_LIMIT
         if #results < limit then
             C_AuctionHouse.RequestMoreBrowseResults()
-            SetGroupHint("Loading all results for grouping...")
+            SetGroupHint(L["Loading all results for grouping..."])
         else
-            SetGroupHint(("Grouping paused: more than %s results"):format(BreakUpLargeNumbers(limit)))
+            SetGroupHint(L["Grouping paused: more than %s results"]:format(BreakUpLargeNumbers(limit)))
         end
         return
     end
@@ -975,35 +1114,167 @@ local function GetBrowseEntry(frame, elementData)
     return type(frame.rowData) == "table" and frame.rowData or nil
 end
 
+-- Own layer above the row's cells: the cells are child frames with their own
+-- background and would hide a texture or text on the row itself
+local function GetRowOverlay(frame)
+    if not frame.ahhTintFrame then
+        local overlay = CreateFrame("Frame", nil, frame)
+        overlay:SetAllPoints()
+        overlay:EnableMouse(false)   -- clicks pass through to the row
+        frame.ahhTintFrame = overlay
+        frame.ahhTint = overlay:CreateTexture(nil, "ARTWORK")
+        frame.ahhTint:SetAllPoints()
+        frame.ahhTint:Hide()
+        frame.ahhLastPrice = overlay:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        frame.ahhLastPrice:Hide()
+    end
+    frame.ahhTintFrame:SetFrameLevel(frame:GetFrameLevel() + 10)
+    return frame.ahhTintFrame
+end
+
+-- The last price ("12g") at the right edge of the name column, i.e. right before the
+-- quantity column. The name column is the only one that fills the row, so it
+-- is the widest cell.
+local function ApplyRowLastPrice(frame, entry)
+    local key = db.options.buyTabRowPrice and entry and StatsKey(entry.itemKey)
+    local last = key and GetLastPaid(key)
+    if not last then
+        if frame.ahhLastPrice then frame.ahhLastPrice:Hide() end   -- rows are recycled
+        return
+    end
+    local overlay = GetRowOverlay(frame)
+    local nameCell, width = nil, 0
+    for _, child in ipairs({ frame:GetChildren() }) do
+        if child ~= overlay and (child:GetWidth() or 0) > width then
+            nameCell, width = child, child:GetWidth()
+        end
+    end
+    local label = frame.ahhLastPrice
+    label:ClearAllPoints()
+    if nameCell then
+        label:SetPoint("RIGHT", nameCell, "RIGHT", -6, 0)
+    else
+        label:SetPoint("RIGHT", frame, "RIGHT", -150, 0)
+    end
+    -- only the colored price, so it fits next to long item names
+    label:SetText(FormatLastPaid(last, entry.minPrice, FormatShortPrice))
+    label:Show()
+end
+
 local function ApplyRowTint(frame, elementData)
     if type(frame) ~= "table" or not frame.CreateTexture then return end
     local entry = GetBrowseEntry(frame, elementData)
     local show = db.options.buyTabHighlight and not prevBoughtActive
         and entry and IsKnownItemKey(entry.itemKey)
     if show then
-        if not frame.ahhTint then
-            -- Own layer above the row's cells: the cells are child frames
-            -- with their own background and would hide a texture on the row itself
-            local overlay = CreateFrame("Frame", nil, frame)
-            overlay:SetAllPoints()
-            overlay:EnableMouse(false)   -- clicks pass through to the row
-            frame.ahhTintFrame = overlay
-            frame.ahhTint = overlay:CreateTexture(nil, "OVERLAY")
-            frame.ahhTint:SetAllPoints()
-        end
-        frame.ahhTintFrame:SetFrameLevel(frame:GetFrameLevel() + 10)
+        GetRowOverlay(frame)
         local c = db.options.buyTabColor
         frame.ahhTint:SetColorTexture(c.r, c.g, c.b, c.a)
         frame.ahhTint:Show()
     elseif frame.ahhTint then
         frame.ahhTint:Hide()   -- rows are recycled, so always reset
     end
+    ApplyRowLastPrice(frame, entry)
 end
 
 local function RefreshBuyTabTint()
     local brf = AuctionHouseFrame and AuctionHouseFrame.BrowseResultsFrame
     local box = brf and brf.ItemList and brf.ItemList.ScrollBox
     ForEachBoxFrame(box, ApplyRowTint)
+end
+
+---------------------------------------------------------------------------
+-- Buy views: "Last paid: ..." when buying an item bought before.
+--   Stackable goods (commodities) use CommoditiesBuyFrame: one unit price and
+--   a quantity, the line goes below the buy button on the left.
+--   Everything else (pets, equipment) uses ItemBuyFrame: one row per auction,
+--   the line goes into the bottom right corner of the item header.
+---------------------------------------------------------------------------
+
+-- Two columns, so the prices start below each other:
+--   Last paid:  1g 94s per unit (Dro)
+--   Average:    1g 94s
+local paidLabels = {}   -- "commodity" / "item" -> holder frame with .names and .values
+
+local function GetPaidLabel(kind)
+    if paidLabels[kind] then return paidLabels[kind] end
+    local ah = AuctionHouseFrame
+    local holder
+    if kind == "commodity" then
+        local display = ah and ah.CommoditiesBuyFrame and ah.CommoditiesBuyFrame.BuyDisplay
+        local button = display and display.BuyButton
+        if not button then return nil end
+        holder = CreateFrame("Frame", nil, display)
+        holder.ignoreInLayout = true   -- BuyDisplay arranges its children itself
+        holder:SetPoint("TOP", button, "BOTTOM", 0, -10)
+    else
+        local display = ah and ah.ItemBuyFrame and ah.ItemBuyFrame.ItemDisplay
+        if not display then return nil end
+        holder = CreateFrame("Frame", nil, display)
+        holder:SetPoint("BOTTOMRIGHT", display, "BOTTOMRIGHT", -16, 10)
+    end
+    holder:SetSize(1, 1)
+    holder.names = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    holder.names:SetJustifyH("LEFT")
+    holder.names:SetPoint("TOPLEFT")
+    holder.values = holder:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    holder.values:SetJustifyH("LEFT")
+    holder.values:SetPoint("TOPLEFT", holder.names, "TOPRIGHT", 6, 0)
+    paidLabels[kind] = holder
+    return holder
+end
+
+local function UpdatePaidLabel(kind, key, nowUnit)
+    local holder = GetPaidLabel(kind)
+    if not holder then return end
+    local last, charKey
+    if key and db.options.buyTabLastPrice then last, charKey = GetLastPaid(key) end
+    if not last then
+        holder:Hide()
+        return
+    end
+    local names = L["Last paid:"]
+    local values = FormatLastPaid(last, nowUnit)
+    if kind == "commodity" then values = L["%s per unit"]:format(values) end
+    if charKey then values = values .. " (" .. GetCharLabel(charKey) .. ")" end
+
+    -- average unit price of the purchases with a known price (see SeedAverages)
+    local s = db.stats[key]
+    if s and (s.avgQty or 0) > 0 then
+        local avg = math.floor(s.avgGold / s.avgQty)
+        names = names .. "\n" .. L["Average:"]
+        values = values .. "\n" .. FormatLastPaid(avg, nowUnit)
+    end
+    holder.names:SetText(names)
+    holder.values:SetText(values)
+    -- size of both columns, so the anchors above place the whole block
+    holder:SetSize(holder.names:GetStringWidth() + 6 + holder.values:GetStringWidth(),
+        math.max(holder.names:GetStringHeight(), holder.values:GetStringHeight()))
+    holder:Show()
+end
+
+-- Lowest buyout per unit of the current non-commodity listings
+local function GetLowestItemPrice(itemKey)
+    local lowest
+    for i = 1, C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0 do
+        local info = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
+        if info and info.buyoutAmount then
+            local unit = math.floor(info.buyoutAmount / math.max(info.quantity or 1, 1))
+            if not lowest or unit < lowest then lowest = unit end
+        end
+    end
+    return lowest
+end
+
+local function OnItemSearchResults(itemKey)
+    if type(itemKey) ~= "table" then return end
+    UpdatePaidLabel("item", StatsKey(itemKey), GetLowestItemPrice(itemKey))
+end
+
+local function OnCommoditySearchResults(itemID)
+    if type(itemID) ~= "number" then return end
+    local info = C_AuctionHouse.GetCommoditySearchResultInfo(itemID, 1)   -- cheapest first
+    UpdatePaidLabel("commodity", "item:" .. itemID, info and info.unitPrice)
 end
 
 local function OpenColorPicker()
@@ -1170,7 +1441,7 @@ local function BuildPrevRows()
         end
     end
 
-    AddCharNode(nil, "All characters")
+    AddCharNode(nil, L["All characters"])
     for _, charKey in ipairs(GetBuyerChars()) do
         AddCharNode(charKey, GetCharLabel(charKey))
     end
@@ -1275,7 +1546,7 @@ StartPrevBoughtSearch = function(charKey, classID, subClassID)
     local ah = AuctionHouseFrame
     local keys = BuildKnownItemKeys(charKey, classID, subClassID)
     if #keys == 0 then
-        Print("No purchases recorded yet.")
+        Print(L["No purchases recorded yet."])
         return
     end
 
@@ -1299,7 +1570,7 @@ StartPrevBoughtSearch = function(charKey, classID, subClassID)
     prevRequeries = 0
     prevRequeryScheduled = false
     LayoutPrevBought()
-    SetGroupHint("Loading current listings...")
+    SetGroupHint(L["Loading current listings..."])
     SendPrevBoughtQuery()
 end
 
@@ -1327,7 +1598,7 @@ local function RestartPrevBought(sorts)
     prevRequeries = 0
     prevRequeryScheduled = false
     prevBoughtWaitTicks = 0
-    SetGroupHint("Loading current listings...")
+    SetGroupHint(L["Loading current listings..."])
     Debug("Previously bought: re-sorting")
     SendPrevBoughtQuery()
 end
@@ -1367,7 +1638,7 @@ local function CreatePrevBoughtButton(ah)
 
     local btn = CreateFrame("Button", nil, cl)
     SetupNavButton(btn)
-    btn.text:SetText("Previously bought")
+    btn.text:SetText(L["Previously bought"])
     btn:SetScript("OnClick", function()
         PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
         if prevTreeOpen then
@@ -1379,9 +1650,8 @@ local function CreatePrevBoughtButton(ah)
     btn:SetScript("OnShow", CopyBlizzardCategoryFont)
     btn:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Previously bought")
-        GameTooltip:AddLine("Shows items you have bought before that are currently listed. "
-            .. "Pick a character below to see only their purchases.", 1, 1, 1, true)
+        GameTooltip:SetText(L["Previously bought"])
+        GameTooltip:AddLine(L["Shows items you have bought before that are currently listed. Pick a character below to see only their purchases."], 1, 1, 1, true)
         GameTooltip:Show()
     end)
     btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1544,7 +1814,7 @@ local function CreateUI()
 
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 58, -8)   -- right of the portrait icon
-    title:SetText("Purchase History")
+    title:SetText(L["Purchase History"])
 
     local count = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     count:SetPoint("LEFT", title, "RIGHT", 10, -1)
@@ -1555,7 +1825,7 @@ local function CreateUI()
     dd:SetupMenu(function(_, root)
         local function IsSelected(v) return db.filter == v end
         local function SetSelected(v) db.filter = v; ns.Refresh() end
-        root:CreateRadio("All characters", IsSelected, SetSelected, ALL)
+        root:CreateRadio(L["All characters"], IsSelected, SetSelected, ALL)
         local chars = {}
         for k in pairs(db.chars) do chars[#chars + 1] = k end
         table.sort(chars)
@@ -1567,14 +1837,13 @@ local function CreateUI()
     local clearBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     clearBtn:SetSize(90, 22)
     clearBtn:SetPoint("RIGHT", dd, "LEFT", -8, 0)
-    clearBtn:SetText("Clear...")
+    clearBtn:SetText(L["Clear..."])
     clearBtn:SetScript("OnClick", AskClear)
     clearBtn:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:SetText("Clear list")
-        GameTooltip:AddLine("Clears the list of the character selected on the right,", 1, 1, 1)
-        GameTooltip:AddLine("or everything when \"All characters\" is selected.", 1, 1, 1)
-        GameTooltip:AddLine("Purchase counters are kept.", 0.6, 0.6, 0.6)
+        GameTooltip:SetText(L["Clear list"])
+        GameTooltip:AddLine(L["Clears the list of the character selected on the right, or everything when \"All characters\" is selected."], 1, 1, 1, true)
+        GameTooltip:AddLine(L["Purchase counters are kept."], 0.6, 0.6, 0.6)
         GameTooltip:Show()
     end)
     clearBtn:SetScript("OnLeave", Row_OnLeave)
@@ -1597,7 +1866,7 @@ local function CreateUI()
         local btn = CreateFrame("Button", nil, sidebar)
         SetupNavButton(btn)
         btn.days = range.days
-        btn.text:SetText(range.label)
+        btn.text:SetText(L[range.label])
         btn:SetPoint("BOTTOMLEFT", 4, 4 + (#TIME_RANGES - i) * NAV_HEIGHT)
         btn:SetPoint("BOTTOMRIGHT", -4, 4 + (#TIME_RANGES - i) * NAV_HEIGHT)
         btn:SetScript("OnClick", function(self)
@@ -1611,7 +1880,7 @@ local function CreateUI()
 
     local timeHeader = sidebar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     timeHeader:SetPoint("BOTTOMLEFT", timeButtons[1], "TOPLEFT", 6, 4)
-    timeHeader:SetText("Time range")
+    timeHeader:SetText(L["Time range"])
 
     local catBox = CreateFrame("Frame", nil, sidebar, "WowScrollBoxList")
     catBox:SetPoint("TOPLEFT", 4, -4)
@@ -1637,8 +1906,33 @@ local function CreateUI()
     header:SetPoint("TOPRIGHT", -26, -4)
     header:SetHeight(20)
     local hcells = LayoutColumns(header, "GameFontNormalSmall")
-    hcells.item:SetText("Item")
-    for _, col in ipairs(RIGHT_COLS) do hcells[col.key]:SetText(col.label) end
+    hcells.item:SetText(L["Item"])
+    for _, col in ipairs(RIGHT_COLS) do hcells[col.key]:SetText(L[col.label]) end
+
+    -- Sort toggle in the bottom strip of the Auction House (the row with the
+    -- player's gold), on the right. Parented to our frame, so it is only
+    -- shown in the History tab.
+    local sortBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    sortBtn:SetSize(170, 20)
+    sortBtn:SetPoint("TOPRIGHT", f, "BOTTOMRIGHT", 0, -4)
+    local function UpdateSortButton()
+        sortBtn:SetText(db.options.sortMode == "count" and L["Sort: Most often bought"] or L["Sort: Last bought"])
+        sortBtn:SetWidth(math.max(170, sortBtn:GetTextWidth() + 24))   -- translations differ in length
+    end
+    UpdateSortButton()
+    sortBtn:SetScript("OnClick", function()
+        db.options.sortMode = (db.options.sortMode == "count") and "recent" or "count"
+        PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+        UpdateSortButton()
+        ns.Refresh()
+    end)
+    sortBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(L["Sort order"])
+        GameTooltip:AddLine(L["Switches between the most recent purchase and the number of purchases (not the quantity)."], 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    sortBtn:SetScript("OnLeave", Row_OnLeave)
 
     local scrollBox = CreateFrame("Frame", nil, inset, "WowScrollBoxList")
     scrollBox:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
@@ -1655,7 +1949,7 @@ local function CreateUI()
 
     local empty = inset:CreateFontString(nil, "OVERLAY", "GameFontDisable")
     empty:SetPoint("CENTER")
-    empty:SetText("No purchases recorded yet.")
+    empty:SetText(L["No purchases recorded yet."])
 
     ui = {
         frame = f, scrollBox = scrollBox, count = count, empty = empty, dropdown = dd, search = search,
@@ -1685,7 +1979,7 @@ local function CreateUI()
     end
 
     tab:SetPoint("LEFT", lastTab, "RIGHT", xOff, 0)
-    tab:SetText("History")
+    tab:SetText(L["History"])
     tab:SetID(index)
     tab.displayMode = HISTORY_MODE
     if ah.tabsForDisplayMode then ah.tabsForDisplayMode[HISTORY_MODE] = index end
@@ -1757,6 +2051,16 @@ end
 -- Counter in every item tooltip (bags, chat links, professions etc.)
 ---------------------------------------------------------------------------
 
+-- Text and color of the tooltip line for a stats entry (nil = never bought)
+local function GetTooltipStatsLine(s)
+    if not s or (s.count or 0) == 0 then
+        return "|cffffcc00AH:|r " .. L["no purchases recorded"], 0.5, 0.5, 0.5
+    end
+    local text = "|cffffcc00AH:|r " .. L["bought %dx, %s total"]:format(s.count, BreakUpLargeNumbers(s.qty or 0))
+    if (s.gold or 0) > 0 then text = text .. ", " .. FormatGold(s.gold) end
+    return text, 1, 1, 1
+end
+
 TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
     if not db or not db.options.globalTooltip or inOwnTooltip then return end
     -- main tooltips only, no comparison tooltips
@@ -1769,12 +2073,23 @@ TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tool
         -- Skip items that can never be on the AH (Bind on Pickup, quest items)
         local bindType = select(14, C_Item.GetItemInfo(id))
         if bindType == nil or bindType == 1 or bindType == 4 then return end
-        tooltip:AddLine("|cffffcc00AH:|r no purchases recorded", 0.5, 0.5, 0.5)
-        return
     end
-    tooltip:AddLine(("|cffffcc00AH:|r bought %dx, %s total"):format(s.count, BreakUpLargeNumbers(s.qty or 0)),
-        1, 1, 1)
+    tooltip:AddLine(GetTooltipStatsLine(s))
 end)
+
+-- Caged battle pets use their own tooltips (bags, AH, chat links)
+local function AddPetLine(tooltip, speciesID)
+    if not db or not db.options.globalTooltip or not tooltip or type(speciesID) ~= "number" then return end
+    if not BattlePetTooltipTemplate_AddTextLine then return end
+    BattlePetTooltipTemplate_AddTextLine(tooltip, GetTooltipStatsLine(db.stats["pet:" .. speciesID]))
+end
+
+if BattlePetToolTip_Show then
+    hooksecurefunc("BattlePetToolTip_Show", function(speciesID) AddPetLine(BattlePetTooltip, speciesID) end)
+end
+if FloatingBattlePet_Show then
+    hooksecurefunc("FloatingBattlePet_Show", function(speciesID) AddPetLine(FloatingBattlePetTooltip, speciesID) end)
+end
 
 ---------------------------------------------------------------------------
 -- Options in the game menu (Esc > Options > AddOns > AH History)
@@ -1789,33 +2104,64 @@ ApplyDefaultCharFilter = function()
     end
 end
 
+StaticPopupDialogs["AHHISTORY_RELOAD"] = {
+    text = "%s",
+    button1 = RELOADUI,
+    button2 = CANCEL,
+    OnAccept = function() ReloadUI() end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+}
+
 local function CreateSettings()
     local category, layout = Settings.RegisterVerticalLayoutCategory("AH History")
+
+    -- Language of the addon; takes effect after a reload, because all frames
+    -- and options are built with the texts of the language chosen at login
+    local CreateDropdown = Settings.CreateDropdown or Settings.CreateDropDown
+    if CreateDropdown and Settings.CreateControlTextContainer then
+        local langSetting = Settings.RegisterAddOnSetting(category,
+            "AHHistory_Language",
+            "language",
+            db.options,
+            Settings.VarType.String,
+            L["Language"],
+            "auto")
+        local function GetLanguageOptions()
+            local container = Settings.CreateControlTextContainer()
+            container:Add("auto", L["Automatic (game language)"])
+            for _, lang in ipairs(ns.LANGUAGES) do container:Add(lang.code, lang.name) end
+            return container:GetData()
+        end
+        CreateDropdown(category, langSetting, GetLanguageOptions,
+            L["Choose the language of AH History. \"Automatic\" uses the language of your game client. Takes effect after reloading the interface."])
+        langSetting:SetValueChangedCallback(function()
+            StaticPopup_Show("AHHISTORY_RELOAD", L["Reload the interface now to change the language?"])
+        end)
+    end
 
     local setting = Settings.RegisterAddOnSetting(category,
         "AHHistory_GlobalTooltip",       -- unique name
         "globalTooltip",                 -- key in db.options
         db.options,
         Settings.VarType.Boolean,
-        "Show purchase counter in item tooltips",
+        L["Show purchase counter in item tooltips"],
         true)
     Settings.CreateCheckbox(category, setting,
-        "Adds a line with your Auction House purchase count to every item tooltip, "
-        .. "e.g. in your bags, chat links or profession windows.")
+        L["Adds a line with your Auction House purchase count to every item tooltip, e.g. in your bags, chat links or profession windows."])
 
     local limitSetting = Settings.RegisterAddOnSetting(category,
         "AHHistory_MaxEntries",
         "maxEntries",
         db.options,
         Settings.VarType.Number,
-        "Maximum list entries",
+        L["Maximum list entries"],
         DEFAULT_MAX_ENTRIES)
     local sliderOptions = Settings.CreateSliderOptions(500, 10000, 500)
     sliderOptions:SetLabelFormatter(MinimalSliderWithSteppersMixin.Label.Right)
     Settings.CreateSlider(category, limitSetting, sliderOptions,
-        "How many different items the History tab keeps. Older entries beyond the limit "
-        .. "are hidden right away and removed on logout, so you can still undo a change "
-        .. "until then. Purchase counters are always kept.")
+        L["How many different items the History tab keeps. Older entries beyond the limit are hidden right away and removed on logout, so you can still undo a change until then. Purchase counters are always kept."])
     limitSetting:SetValueChangedCallback(function() ns.Refresh() end)
 
     local sidebarSetting = Settings.RegisterAddOnSetting(category,
@@ -1823,11 +2169,10 @@ local function CreateSettings()
         "showSidebar",
         db.options,
         Settings.VarType.Boolean,
-        "Show category and time filters",
+        L["Show category and time filters"],
         true)
     Settings.CreateCheckbox(category, sidebarSetting,
-        "Shows a sidebar in the History tab with item categories like in the Buy tab "
-        .. "and a time range filter. When disabled, the list uses the full width.")
+        L["Shows a sidebar in the History tab with item categories like in the Buy tab and a time range filter. When disabled, the list uses the full width."])
     sidebarSetting:SetValueChangedCallback(function() ApplySidebar() end)
 
     local charSetting = Settings.RegisterAddOnSetting(category,
@@ -1835,60 +2180,79 @@ local function CreateSettings()
         "defaultCurrentChar",
         db.options,
         Settings.VarType.Boolean,
-        "Show only the current character by default",
+        L["Show only the current character by default"],
         false)
     Settings.CreateCheckbox(category, charSetting,
-        "When enabled, the History tab starts filtered to the character you are logged in with. "
-        .. "When disabled, it starts with all characters. You can still switch at any time "
-        .. "with the dropdown in the History tab.")
+        L["When enabled, the History tab starts filtered to the character you are logged in with. When disabled, it starts with all characters. You can still switch at any time with the dropdown in the History tab."])
     local buySetting = Settings.RegisterAddOnSetting(category,
         "AHHistory_BuyTabKnownFirst",
         "buyTabKnownFirst",
         db.options,
         Settings.VarType.Boolean,
-        "Show previously bought items first in the Buy tab",
+        L["Show previously bought items first in the Buy tab"],
         true)
     Settings.CreateCheckbox(category, buySetting,
-        "Groups items you have bought before at the top of the Buy tab search results. "
-        .. "The chosen column sorting still applies within both groups. "
-        .. "Changes take effect with the next search.")
+        L["Groups items you have bought before at the top of the Buy tab search results. The chosen column sorting still applies within both groups. Changes take effect with the next search."])
 
     local loadSetting = Settings.RegisterAddOnSetting(category,
         "AHHistory_GroupLoadLimit",
         "groupLoadLimit",
         db.options,
         Settings.VarType.Number,
-        "Results to load for grouping",
+        L["Results to load for grouping"],
         DEFAULT_GROUP_LOAD_LIMIT)
     local loadOptions = Settings.CreateSliderOptions(100, 5000, 100)
     loadOptions:SetLabelFormatter(MinimalSliderWithSteppersMixin.Label.Right)
     Settings.CreateSlider(category, loadSetting, loadOptions,
-        "Searches with up to this many results are loaded completely, so previously bought "
-        .. "items can be grouped at the top. Larger searches are shown without grouping.\n\n"
-        .. "|cffff4040Warning: higher values send more requests to the server. This can make "
-        .. "the Auction House noticeably slower and may trigger Blizzard's request throttling.|r")
+        L["Searches with up to this many results are loaded completely, so previously bought items can be grouped at the top. Larger searches are shown without grouping."]
+        .. "\n\n|cffff4040"
+        .. L["Warning: higher values send more requests to the server. This can make the Auction House noticeably slower and may trigger Blizzard's request throttling."]
+        .. "|r")
 
     local tintSetting = Settings.RegisterAddOnSetting(category,
         "AHHistory_BuyTabHighlight",
         "buyTabHighlight",
         db.options,
         Settings.VarType.Boolean,
-        "Highlight previously bought items in the Buy tab",
+        L["Highlight previously bought items in the Buy tab"],
         true)
     Settings.CreateCheckbox(category, tintSetting,
-        "Tints the rows of items you have bought before in the Buy tab search results.")
+        L["Tints the rows of items you have bought before in the Buy tab search results."])
     tintSetting:SetValueChangedCallback(function() RefreshBuyTabTint() end)
+
+    local priceSetting = Settings.RegisterAddOnSetting(category,
+        "AHHistory_BuyTabLastPrice",
+        "buyTabLastPrice",
+        db.options,
+        Settings.VarType.Boolean,
+        L["Show the price you paid last time"],
+        true)
+    Settings.CreateCheckbox(category, priceSetting,
+        L["Shows the unit price you paid last time when you open an item to buy it. Green: cheaper now, red: more expensive now. For equipment, the price of the last purchase is shown regardless of the item level."])
+    priceSetting:SetValueChangedCallback(function()
+        for _, holder in pairs(paidLabels) do holder:SetShown(db.options.buyTabLastPrice and holder:IsShown()) end
+    end)
+
+    local rowPriceSetting = Settings.RegisterAddOnSetting(category,
+        "AHHistory_BuyTabRowPrice",
+        "buyTabRowPrice",
+        db.options,
+        Settings.VarType.Boolean,
+        L["Show the last price in the search results"],
+        false)
+    Settings.CreateCheckbox(category, rowPriceSetting,
+        L["Also shows the price you paid last time next to the item name in the Buy tab search results, in short form and colored the same way. Very long item names can overlap with it."])
+    rowPriceSetting:SetValueChangedCallback(function() RefreshBuyTabTint() end)
 
     local prevCatSetting = Settings.RegisterAddOnSetting(category,
         "AHHistory_PrevBoughtCategories",
         "prevBoughtCategories",
         db.options,
         Settings.VarType.Boolean,
-        "Show categories under \"Previously bought\"",
+        L["Show categories under \"Previously bought\""],
         true)
     Settings.CreateCheckbox(category, prevCatSetting,
-        "Shows item categories below each character in the \"Previously bought\" entry "
-        .. "of the Buy tab. Disable this if the list on the left gets too long.")
+        L["Shows item categories below each character in the \"Previously bought\" entry of the Buy tab. Disable this if the list on the left gets too long."])
     prevCatSetting:SetValueChangedCallback(function()
         if prevBoughtActive and prevCatClass and not db.options.prevBoughtCategories then
             StartPrevBoughtSearch(prevBoughtChar)   -- clear the category filter
@@ -1898,10 +2262,10 @@ local function CreateSettings()
     end)
 
     if layout and CreateSettingsButtonInitializer then
-        layout:AddInitializer(CreateSettingsButtonInitializer("Highlight color", "Choose color...",
-            OpenColorPicker, "Color and transparency of the Buy tab highlight.", true))
-        layout:AddInitializer(CreateSettingsButtonInitializer("Reset highlight color", "Reset",
-            ResetTintColor, "Restores the default gold highlight.", true))
+        layout:AddInitializer(CreateSettingsButtonInitializer(L["Highlight color"], L["Choose color..."],
+            OpenColorPicker, L["Color and transparency of the Buy tab highlight."], true))
+        layout:AddInitializer(CreateSettingsButtonInitializer(L["Reset highlight color"], L["Reset"],
+            ResetTintColor, L["Restores the default gold highlight."], true))
     end
 
     charSetting:SetValueChangedCallback(function()
@@ -1934,6 +2298,29 @@ local function MigrateV1()
     end
 end
 
+-- Start values for the average price of items bought before it was added:
+-- every list entry knows the last unit price and quantity per character.
+-- Runs once per item; new purchases are then added in RecordPurchase.
+local function SeedAverages()
+    for key, s in pairs(db.stats) do
+        if not s.avgCount then
+            s.avgGold, s.avgQty, s.avgCount = 0, 0, 0
+            local e = db.entries[key]
+            for _, c in pairs(e and e.chars or {}) do
+                if c.lastUnit then
+                    local qty = math.max(c.lastQty or 1, 1)
+                    s.avgGold  = s.avgGold + c.lastUnit * qty
+                    s.avgQty   = s.avgQty + qty
+                    s.avgCount = s.avgCount + 1
+                end
+            end
+            if s.avgCount == 0 and s.lastUnit then   -- list entry already removed
+                s.avgGold, s.avgQty, s.avgCount = s.lastUnit, 1, 1
+            end
+        end
+    end
+end
+
 local handlers = {}
 
 function handlers.ADDON_LOADED(name)
@@ -1942,6 +2329,8 @@ function handlers.ADDON_LOADED(name)
     db = AHHistoryDB
     db.entries = db.entries or {}
     db.stats   = db.stats or {}
+    db.log      = db.log or {}
+    db.logChars = db.logChars or {}
     db.chars   = db.chars or {}
     db.filter  = db.filter or ALL
     db.options = db.options or {}
@@ -1953,8 +2342,14 @@ function handlers.ADDON_LOADED(name)
     if db.options.buyTabHighlight == nil then db.options.buyTabHighlight = true end
     if db.options.groupLoadLimit == nil then db.options.groupLoadLimit = DEFAULT_GROUP_LOAD_LIMIT end
     if db.options.prevBoughtCategories == nil then db.options.prevBoughtCategories = true end
+    if db.options.sortMode == nil then db.options.sortMode = "recent" end
+    if db.options.buyTabLastPrice == nil then db.options.buyTabLastPrice = true end
+    if db.options.buyTabRowPrice == nil then db.options.buyTabRowPrice = false end
+    if db.options.language == nil then db.options.language = "auto" end
+    ns.SetLanguage(db.options.language)   -- before any frame or option is created
     if type(db.options.buyTabColor) ~= "table" then db.options.buyTabColor = CopyTable(DEFAULT_TINT) end
     MigrateV1()
+    SeedAverages()
     CreateSettings()
 
     -- Wait one frame so other addons (e.g. TSM) create their tabs first,
@@ -1965,7 +2360,10 @@ function handlers.ADDON_LOADED(name)
 end
 
 function handlers.PLAYER_LOGOUT()
-    if db then Prune() end
+    if db then
+        Prune()
+        TrimLog()
+    end
 end
 
 function handlers.PLAYER_LOGIN()
@@ -1977,8 +2375,12 @@ end
 function handlers.ITEM_SEARCH_RESULTS_UPDATED(itemKey)
     if type(itemKey) == "table" then lastItemKey = itemKey end
     CheckEmptyBuyView(itemKey)
+    OnItemSearchResults(itemKey)
 end
 handlers.ITEM_SEARCH_RESULTS_ADDED = handlers.ITEM_SEARCH_RESULTS_UPDATED
+
+function handlers.COMMODITY_SEARCH_RESULTS_UPDATED(itemID) OnCommoditySearchResults(itemID) end
+handlers.COMMODITY_SEARCH_RESULTS_ADDED = handlers.COMMODITY_SEARCH_RESULTS_UPDATED
 
 function handlers.AUCTION_HOUSE_PURCHASE_COMPLETED(auctionID)
     local p = pendingItem
@@ -2151,9 +2553,45 @@ SlashCmdList.AHHISTORY = function(msg)
             debugFrame:UnregisterAllEvents()
             Print("Debug off.")
         end
+    elseif msg == "gold" then
+        -- gold spent overall, per character and the top 5 items
+        local total, perChar, items = 0, {}, {}
+        for key, s in pairs(db.stats) do
+            if (s.gold or 0) > 0 then
+                total = total + s.gold
+                items[#items + 1] = { key = key, gold = s.gold }
+                for charKey, sc in pairs(s.chars) do
+                    if (sc.gold or 0) > 0 then perChar[charKey] = (perChar[charKey] or 0) + sc.gold end
+                end
+            end
+        end
+        if total == 0 then
+            Print(L["No gold spending recorded yet. It is tracked for purchases from this version on."])
+            return
+        end
+        Print(L["Total: %s"]:format(FormatGold(total)))
+
+        Print(L["Gold spent per character:"])
+        local chars = {}
+        for charKey in pairs(perChar) do chars[#chars + 1] = charKey end
+        table.sort(chars, function(a, b) return perChar[a] > perChar[b] end)
+        for _, charKey in ipairs(chars) do
+            Print("  " .. GetCharLabel(charKey) .. ": " .. FormatGold(perChar[charKey]))
+        end
+
+        Print(L["Most gold spent on:"])
+        table.sort(items, function(a, b) return a.gold > b.gold end)
+        for i = 1, math.min(5, #items) do
+            local key = items[i].key
+            -- the list entry may already be pruned, the counters never are
+            local e = db.entries[key]
+            local id = tonumber(key:match("^item:(%d+)"))
+            local link = (e and e.link) or (id and select(2, C_Item.GetItemInfo(id))) or key
+            Print(("  %d. %s: %s"):format(i, link, FormatGold(items[i].gold)))
+        end
     else
         local n = 0
         for _ in pairs(db.entries) do n = n + 1 end
-        Print(("%d items in list. Commands: /ahhistory options, /ahhistory debug"):format(n))
+        Print(L["%d items in list. Commands: /ahhistory options, /ahhistory gold, /ahhistory debug"]:format(n))
     end
 end
