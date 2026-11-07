@@ -1,5 +1,9 @@
 # AH History
 
+## v1.1.1
+
+- Fixed: in combat (e.g. in arena) the action bar could report "AHHistory tried to call the protected function SetAttribute". The purchase counter is no longer added to tooltips during combat.
+
 ## v1.1.0
 
 - New sort toggle in the History tab (bottom right, next to your gold): sort by last purchase or by how often you bought an item (number of purchases, not quantity).

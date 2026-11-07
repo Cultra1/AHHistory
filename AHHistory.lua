@@ -2063,6 +2063,10 @@ end
 
 TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
     if not db or not db.options.globalTooltip or inOwnTooltip then return end
+    -- Not in combat: action buttons refresh their tooltip in the middle of
+    -- protected updates, and running our code there taints them (blocked
+    -- SetAttribute on the action bar, e.g. in arena)
+    if InCombatLockdown() then return end
     -- main tooltips only, no comparison tooltips
     if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end
     local id = data and data.id
@@ -2080,6 +2084,7 @@ end)
 -- Caged battle pets use their own tooltips (bags, AH, chat links)
 local function AddPetLine(tooltip, speciesID)
     if not db or not db.options.globalTooltip or not tooltip or type(speciesID) ~= "number" then return end
+    if InCombatLockdown() then return end   -- see the item tooltip above
     if not BattlePetTooltipTemplate_AddTextLine then return end
     BattlePetTooltipTemplate_AddTextLine(tooltip, GetTooltipStatsLine(db.stats["pet:" .. speciesID]))
 end
